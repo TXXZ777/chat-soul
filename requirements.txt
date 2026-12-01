@@ -1,0 +1,7 @@
+httpx>=0.27
+# QQ 的 OneBot WebSocket 通道；app 顶层会导入 onebot，因此所有入口都需要它
+websockets>=12
+# 看图是正式支持的能力：缩图、像素防线都依赖它（B9，不再隐式可选）
+Pillow>=10
+# Windows 上没有系统时区库，装上这个 ZoneInfo 才能正确识别 Asia/Shanghai
+tzdata>=2024.1
