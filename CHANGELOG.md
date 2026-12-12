@@ -1,5 +1,10 @@
 # 更新日志（CHANGELOG）
 
+## [v1.0.1] - 2026-12-12
+
+### 修复
+- **图片 HTTPS 取图（IP 字面量 CDN）**：NapCat/QQ 的图片 CDN 有时返回 `https://<IP>:443/...`，证书签给域名，严格 hostname 校验会失败，图片只留下 `[图片]` 占位。现在仅对 IP 字面量放宽 hostname 校验（`check_hostname=False`），证书链仍按系统 CA 校验（`CERT_REQUIRED`），不是 `verify=False`；域名链接继续使用原始 URL 严格校验，不做 IP 改写。自检新增两条断言覆盖 IP/域名判定与证书链校验。
+
 ## [v1.0.0] - 开源首版整理（Open-Source Release）
 
 面向 GitHub 公开发布完成的整理与产品化调整：

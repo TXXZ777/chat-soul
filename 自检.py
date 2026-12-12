@@ -2575,6 +2575,13 @@ def t_a_regressions() -> None:
     segs = [{"type": "image", "data": {"url": f"https://example.com/{i}.jpg"}}
             for i in range(6)]
     check("A13：图片张数上限 4", len(onebot_mod._image_urls(segs)) == 4)
+    import ssl as _ssl
+    _ip_ctx = onebot_mod._image_ip_ssl_context()
+    check("A13：图片IP链接只放宽hostname，证书链仍校验",
+          _ip_ctx.check_hostname is False and _ip_ctx.verify_mode == _ssl.CERT_REQUIRED)
+    check("A13：图片IP/域名判定",
+          onebot_mod._is_ip_literal("36.155.206.219")
+          and not onebot_mod._is_ip_literal("gchat.qpic.cn"))
 
     try:
         from PIL import Image

@@ -14,6 +14,7 @@ import ipaddress
 import json
 import logging
 import socket
+import ssl
 import time
 import uuid
 from pathlib import Path
@@ -401,6 +402,33 @@ def _image_urls(message) -> list[str]:
     return urls[:MAX_IMAGE_COUNT]
 
 
+_IP_IMAGE_SSL: ssl.SSLContext | None = None
+
+
+def _is_ip_literal(host: str) -> bool:
+    """URL 的 host 是不是 IP 字面量（域名解析出来的不算）。"""
+    try:
+        ipaddress.ip_address((host or "").strip().strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+
+def _image_ip_ssl_context() -> ssl.SSLContext:
+    """QQ/NapCat 的图片 CDN 常给 IP 链接，证书却签给域名。
+
+    这里只放宽“主机名必须等于这个 IP”，证书链仍然按系统 CA 校验
+    （CERT_REQUIRED）——不是 verify=False。域名链接照旧走严格校验。
+    """
+    global _IP_IMAGE_SSL
+    if _IP_IMAGE_SSL is None:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        _IP_IMAGE_SSL = ctx
+    return _IP_IMAGE_SSL
+
+
 async def _fetch_image(client, u: str) -> bytes | None:
     """取一张图（下载或读本地文件）。三道限制都在这一步：
 
@@ -422,6 +450,23 @@ async def _fetch_image(client, u: str) -> bytes | None:
                 log.warning("拒绝内网/非法图片地址：%s", u[:80])
                 return None
             fetch_url, headers, extensions = target
+            # NapCat 的图片 URL 有时是 https://<CDN IP>:443/download?...，
+            # 证书却是签给域名的。IP 字面量只放宽 hostname 校验，
+            # 证书链仍验证；域名仍走上面传入的严格 client。
+            p = urlparse(u)
+            host = (p.hostname or "").strip().strip("[]")
+            if p.scheme == "https":
+                if _is_ip_literal(host):
+                    async with httpx.AsyncClient(
+                            timeout=30.0, follow_redirects=False,
+                            verify=_image_ip_ssl_context()) as ip_client:
+                        return await _fetch_limited(ip_client, fetch_url, headers, extensions)
+                # 域名 HTTPS 不能把 URL 改写成 IP：httpcore 的主机名校验认
+                # URL host，sni_hostname 扩展只改 SNI、不改校验名；改写后
+                # 证书必然对不上（实测多媒体 CDN 就是这样）。_pinned_target
+                # 已经校验过解析结果全是公网 IP，这里用原始域名取图。
+                # 代价：校验与连接之间有一次 DNS 窗口，图片场景接受。
+                return await _fetch_limited(client, u)
             return await _fetch_limited(client, fetch_url, headers, extensions)
         # 本地 stat/read_bytes 也是阻塞 IO，同样移出事件循环（B7）。
         return await asyncio.to_thread(_read_limited_file, Path(u))
