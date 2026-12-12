@@ -82,9 +82,9 @@ python3 run.py init
 ### 5. 验证（三道，全过才算装好）
 
 ```bash
-python3 run.py check           # 期望：配置体检通过、数据库可写、exit 0
-python3 自检.py                 # 期望：964 项全过（纯离线，不需要网络）
-python3 run.py console --mock  # 期望：能和离线假模型对话；输入 /bye 退出
+python3 run.py check           # 期望：数据库可写、exit 0，且出现 [v] DeepSeek 通
+python3 自检.py                 # 期望：全部通过（900+ 项，纯离线，不需要网络）
+python3 run.py console --mock  # 期望：能和离线假模型对话；输入 /quit 退出
 ```
 
 任何一道失败：按下面「故障排查」处理，不要跳过。
@@ -93,7 +93,7 @@ python3 run.py console --mock  # 期望：能和离线假模型对话；输入 /
 
 ```bash
 python3 run.py console        # 本地对话
-python3 run.py telegram       # Telegram（需 TELEGRAM_BOT_TOKEN）
+python3 run.py bot             # Telegram（需 TELEGRAM_BOT_TOKEN）
 python3 run.py qq             # QQ（需 NapCat 桌面端在跑）
 ```
 
@@ -113,14 +113,15 @@ Telegram 只需 bot token，配置最简单，适合第一次使用。
 
 1. **日常怎么启动、怎么停止**
    - 本地对话：双击 `console.bat`（或 `python run.py console`）；
-   - QQ/Telegram 通道：`启动QQ.bat` / `python run.py telegram`；
+   - QQ/Telegram 通道：`启动QQ.bat` / `python run.py bot`；
    - 停止 = 关掉那个窗口。
 2. **记忆存在哪、怎么备份**
    - 全部记忆 = `data/engine.db` 一个文件；备份它 = 备份她的全部记忆；
    - 日志 = `data/engine.log`。
 3. **这个软件是干什么的、有什么特点**
    - 读 `README.md` 总结：一个住在你电脑里的 AI 陪伴角色，有自己的生活、记忆、情绪；
-   - 强调：记忆是本地的、私有的，不会上传。
+   - 记忆存在本地数据库（`data/engine.db`），不上传；但对话内容会发送到你配置的
+     模型服务（云端 API）——这是她"思考"的来源。
 4. **设计上做了哪些取舍**
    - 读 `DESIGN.md` 总结，用大白话讲 2~3 条最要紧的：
      例如"她不秒回、会等一会儿再答""记忆不删原话但会自己整理""不写死台词"等。
@@ -143,8 +144,10 @@ Telegram 只需 bot token，配置最简单，适合第一次使用。
 | `persona.json` 不存在 / 人格不对 | 第 4 步 |
 | Pillow 装不上 | `pip install --only-binary=:all: pillow` |
 | 中文乱码 | Windows 终端用 UTF-8；Linux 设 `LANG=C.UTF-8` |
-| `run.py check` 报端口/连接失败 | 那是 QQ/Telegram 通道没通，不影响本地 console |
-| `run.py preview` 里看不到人格（【你自己】） | 全新安装、还没跑过真对话时属正常：人格尚未写进库。跑一次 `python3 run.py console` 再看。不影响真实聊天 |
+| `run.py check` 显示离线假模型（mock） | 忘填 `DEEPSEEK_API_KEY`：补上再跑，必须看到 `[v] DeepSeek 通` 才算 API 验证过 |
+| `run.py check` 报 QQ 通道没通 | 非致命：只打 `[-]`，exit 0，本地 console 不受影响 |
+| `run.py check` 报 Telegram 连不上 | 若 `.env` 填了 token 却连不上，check 会返回 1：清空 token 或修 token |
+| `run.py preview` 里看不到人格（【你自己】） | 连 `persona.json` 都没建时才会这样：先做第 4 步 |
 
 ## 数据位置
 
