@@ -58,7 +58,10 @@ def assemble(engine, *, trigger: str, burst: list[str] | None = None,
     state = store.state()
     relationship = store.relationship() or dict(DEFAULT_RELATIONSHIP)
 
-    card = store.persona() or {}
+    # 全新安装/dry 启动时库里还没有人格（dry 不写库），退到 boot 从
+    # persona.json 读进来的 engine.card——否则 preview 在空库上看不到
+    # 【你自己】，像装错了一样。库里有就以库为准。
+    card = store.persona() or getattr(engine, "card", None) or {}
     created = 0.0
     try:
         row = store.db.execute("SELECT created FROM persona WHERE id=1").fetchone()

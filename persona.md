@@ -8,6 +8,10 @@
 >
 > 如果你更习惯手写全套字段，也可以直接复制 `persona.example.json` 为 `persona.json`，
 > 改完后运行 `python run.py reload` 即可生效。
+>
+> **写得越具体越好**：时间点、地点、口头禅、矛盾、例外情况、自欺——
+> 参考 `persona.example.json` 的密度，不要只写标签。"会生气的"要写到具体场景，
+> "voice" 要写到打字习惯，"day_shape" 要写到几点几分。
 
 ## 基本设定
 
