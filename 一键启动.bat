@@ -11,6 +11,7 @@ for /d %%d in ("%LOCALAPPDATA%\Programs\Python\Python3*") do if exist "%%d\pytho
 if exist "%~dp0.venv\Scripts\python.exe" set "PY=%~dp0.venv\Scripts\python.exe"
 
 REM Check whether OneBot port 3001 is already listening (external or running NapCat).
+echo [NapCat] This launcher checks local port 3001. For a custom QQ_WS, use run.py qq.
 netstat -ano | findstr ":3001" | findstr "LISTENING" >nul
 if not errorlevel 1 (
     echo [NapCat] port 3001 already LISTENING - skipping NapCat startup.
@@ -52,13 +53,13 @@ if %SHOW%==0 echo   ... still waiting %WAIT_MAX%s (%WAITED%s elapsed)   QR: qq\n
 goto :wait_login
 
 :napcat_timeout
-echo [NapCat] %WAIT_MAX%s reached, QQ is still not logged in.
+echo [NapCat] %WAIT_MAX%s reached without detecting a listener on port 3001.
 echo   Scan this file: %~dp0qq\napcat-dist\napcat\cache\qrcode.png
 echo   HER starts anyway and keeps retrying - it connects once you scan.
 goto :start_her
 
 :napcat_ready
-echo [NapCat] OneBot ready: ws://127.0.0.1:3001
+echo [NapCat] Port 3001 is listening. HER will connect to the configured QQ_WS.
 
 :start_her
 echo.

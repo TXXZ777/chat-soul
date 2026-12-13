@@ -7,17 +7,16 @@ import asyncio
 import json
 import logging
 import os
-import shutil
+import sqlite3
 import sys
-import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from . import config, console, memory, persona, util, weight
+from . import cleanup, config, console, memory, persona, util, weight
 from .config import ROOT, Settings, describe
 from .engine import Engine
 from .llm import build_llm
-from .onebot import OneBotClient, OneBotTransport, run_loop as qq_loop
+from .onebot import OneBotClient, OneBotTransport, apply_owner_preset, run_loop as qq_loop
 from .schedule import LifeSchedule
 from .store import Store, normalize_relationship
 from .telegram import TelegramAPI, TelegramTransport, poll_loop
@@ -26,7 +25,7 @@ log = logging.getLogger("engine")
 
 
 # --------------------------------------------------------------------------- #
-def setup_logging(settings: Settings) -> None:
+def setup_logging(settings: Settings, *, file_log: bool = True) -> None:
     fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(name)s | %(message)s", "%m-%d %H:%M:%S")
 
     root = logging.getLogger()
@@ -43,16 +42,17 @@ def setup_logging(settings: Settings) -> None:
     stream.setFormatter(fmt)
     root.addHandler(stream)
 
-    try:
-        path = Path(settings.db_path).parent
-        path.mkdir(parents=True, exist_ok=True)
-        file = RotatingFileHandler(path / "engine.log", maxBytes=2_000_000,
-                                   backupCount=3, encoding="utf-8")
-        file.setFormatter(fmt)
-        root.addHandler(file)
-    except Exception:
-        # 写不了日志文件不算致命，控制台照常输出
-        pass
+    if file_log:
+        try:
+            path = Path(settings.db_path).parent
+            path.mkdir(parents=True, exist_ok=True)
+            file = RotatingFileHandler(path / "engine.log", maxBytes=2_000_000,
+                                       backupCount=3, encoding="utf-8")
+            file.setFormatter(fmt)
+            root.addHandler(file)
+        except Exception:
+            # 写不了日志文件不算致命，控制台照常输出
+            pass
 
     # httpx 的 INFO 会把完整请求 URL 打出来 —— 而 Telegram 的 URL 里带着
     # bot token（https://api.telegram.org/bot<token>/getUpdates），
@@ -61,50 +61,7 @@ def setup_logging(settings: Settings) -> None:
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
-def _scrub_engine_log(settings: Settings) -> None:
-    """第二十二轮（#6）：reset 同时擦掉 engine.log（含"发出/回合"原文）+ 轮转备份。
-
-    原来 reset 只清库表，engine.log 里仍躺着历史对话原文（"scrub"承诺不成立）。
-    先关文件 handler 释放句柄（Windows 下开着删不掉），删不掉就清空内容，
-    再重建一个新 handler 让后续日志继续记。
-    """
-    path = Path(settings.db_path).parent
-    root = logging.getLogger()
-    for h in list(root.handlers):
-        if isinstance(h, RotatingFileHandler):
-            root.removeHandler(h)
-            try:
-                h.close()
-            except Exception:
-                pass
-    targets = [path / "engine.log"] + list(path.glob("engine.log.*"))
-    _scrub_failed = []
-    for p in targets:
-        try:
-            if p.exists():
-                p.unlink()
-        except OSError:
-            try:
-                with open(p, "w", encoding="utf-8"):
-                    pass
-            except OSError:
-                # 第二十二轮（P3-20）：删不掉也清不掉（外部进程拒绝写/删占用）→
-                # 不再静默，留痕告警（日志原文可能残留）。
-                _scrub_failed.append(str(p))
-    if _scrub_failed:
-        log.warning("reset 擦日志不净（被占用，原文可能残留）：%s", _scrub_failed)
-    try:
-        path.mkdir(parents=True, exist_ok=True)
-        fh = RotatingFileHandler(path / "engine.log", maxBytes=2_000_000,
-                                 backupCount=3, encoding="utf-8")
-        fh.setFormatter(logging.Formatter(
-            "%(asctime)s %(levelname)-7s %(name)s | %(message)s", "%m-%d %H:%M:%S"))
-        root.addHandler(fh)
-    except Exception:
-        pass
-
-
-def _open(settings: Settings, *, readonly: bool = False):
+def _open(settings: Settings, *, readonly: bool = False, with_model: bool = True):
     db_path = settings.db_path
     # 第二十一轮（独立审查 P2-4）：只读命令（status/memory/preview）遇上还没初始化
     # 的库——mode=ro 打不开不存在的文件会直接 traceback，用户以为项目坏了。
@@ -128,7 +85,7 @@ def _open(settings: Settings, *, readonly: bool = False):
         store.caps["fact"] = int(getattr(settings, "fact_cap", 150))
     except Exception:
         pass
-    llm = build_llm(settings)
+    llm = build_llm(settings) if with_model else None
     tzi = util.tz(settings)
     try:
         store.set_timezone(tzi, getattr(settings, "day_rollover_hour", 4.0))
@@ -138,16 +95,48 @@ def _open(settings: Settings, *, readonly: bool = False):
 
 
 # --------------------------------------------------------------------------- #
-async def cmd_init(settings: Settings) -> int:
+async def cmd_init(settings: Settings, *, new: bool = False) -> int:
+    if new and (settings.mock or not settings.api_key or settings.db_path == ':memory:'):
+        print('init --new 需要真实模型和持久库，未换人。', file=sys.stderr)
+        return 7
+    if new and not persona.missing(settings):
+        print(f'请先移走现有角色卡 {persona.card_path(settings)} 再执行 init --new。', file=sys.stderr)
+        return 4
+    lock = _acquire_instance_lock(settings)
+    if lock is None:
+        print('无法获取实例锁，请先关闭运行中的她再初始化。', file=sys.stderr)
+        return 6
+    try:
+        return await _init_locked(settings, new)
+    except (OSError, sqlite3.Error, RuntimeError) as exc:
+        print(f'初始化失败：{exc}', file=sys.stderr)
+        return 5
+    finally:
+        _release_instance_lock(lock)
+
+
+async def _init_locked(settings: Settings, new: bool) -> int:
     store, llm, tzi = _open(settings)
     try:
         try:
+            restore = not new and persona.missing(settings) and store.persona() is not None
             card = await persona.ensure(llm, store, settings.seed, settings.hint,
-                                        settings=settings)
+                                        force=new, settings=settings)
         except RuntimeError as exc:
             # 人格生成失败（模型返回了垃圾）—— 给一段人话，而不是 traceback
             print(f"\n{exc}\n", file=sys.stderr)
             return 4
+        if store.persistent and not settings.mock:
+            print(f'人格已保存在数据库 {store.path}')
+            if restore and persona.missing(settings):
+                persona.write_fixed(settings, card)
+            if persona.read_fixed(settings) != persona._normalize(card):
+                print(f'[!] 固定人格文件未同步：{persona.card_path(settings)}。请保留数据库，'
+                      '修复文件或目录权限后重跑 init。', file=sys.stderr)
+                return 8
+            print(f'固定人格文件 {persona.card_path(settings)}')
+        if new:
+            print('已换人，旧记忆和日程仍保留。需要从头认识请执行 reset。')
         print("\n她就是这个人了：")
         print(f"  名字   {card.get('name')}  {card.get('age')} 岁  {card.get('city')}")
         print(f"  一句话 {card.get('one_line')}")
@@ -172,158 +161,82 @@ async def cmd_reload(settings: Settings) -> int:
     允许在她运行中执行（README 的热重载承诺）：只写 persona 表，引擎下一次
     ensure_day/assemble 会从库里读到新卡。SQLite 事务保证单行写入原子。
     """
-    store, llm, tzi = _open(settings)
+    fixed = persona.read_fixed(settings)
+    if not persona._looks_valid(fixed):
+        print(f'无法重载 {settings.persona_json}，请检查文件、名字、自述和版本。', file=sys.stderr)
+        return 2
+    store = Store(settings.db_path)
     try:
-        fixed = persona.read_fixed(settings)
-        if fixed is None:
-            print(f"没找到可用的 {settings.persona_json}，无法重载。", file=sys.stderr)
-            return 2
-        # 第十八轮（B18）：与 init 同口径——不像完整人格的卡不重载，
-        # 免得手工编辑半截/兜底卡盖掉库里的好人格。
-        if not persona._looks_valid(fixed):
-            print("这张卡不像一份完整人格（名字是兜底「她」或自述为空），不重载。",
-                  file=sys.stderr)
-            return 2
         store.save_persona(fixed, version=int(fixed.get("version") or 2))
         print(f"已重载：{persona.summary_line(fixed)}（记忆保留）")
         return 0
     finally:
-        await llm.aclose()
         store.close()
 
 
-def _looks_like_db_backup(p: Path) -> bool:
-    """是不是"她"的库备份：目录里得有 engine.db*，文件本身得是 engine.db*。
-
-    第三十九轮（外部复查 #8b）：--purge 原来把库目录/项目 data 下所有
-    backup_* 整个 rmtree，一个无关的 backup_photos/ 也会被误删。
-    """
-    try:
-        if p.is_dir():
-            return any((p / n).exists() for n in
-                       ("engine.db", "engine.db-wal", "engine.db-shm"))
-        return p.name.startswith("engine.db")
-    except OSError:
-        return False
-
-
-def _stale_copies(settings: Settings) -> list[Path]:
-    """reset 只清"正在用的那个库"。磁盘上通常还躺着几份副本：
-
-      · 手动备份（backup_YYYYMMDD/）—— 里面是一整个完整的旧库，连 wal 一起
-      · 迁移残留（engine.db.old_*、engine.db-wal.old_*）
-      · 从 U 盘拷进来的旧存档（_u盘旧存档_*，旧格式的 history/save_data）
-
-    这些都不归 reset 管，但如果只清主库却不提它们，人很容易以为"她忘了"，
-    实际上磁盘上还留着完整的对话。所以这里把它们找出来，默认只报告，
-    加 --purge 才真删。
-    """
+async def cmd_reset(settings: Settings, purge: bool = False, *, dry_run: bool = False) -> int:
+    """纯本地操作。0 完成，4/6/7 未执行，5 失败，8 主库已重置但可能有残留。"""
+    if settings.mock or settings.db_path == ':memory:':
+        print('未执行清理。reset 需要持久库，不能使用 mock。', file=sys.stderr)
+        return 7
     db = Path(settings.db_path)
-    base = db.parent
-    out: list[Path] = []
-    # 只在两个确定的根目录里找：库所在目录、项目里的 data/。
-    # 以前还扫了 Path.cwd() 和它的上一级 —— 那样在别的目录执行
-    # `python 路径\run.py reset --purge` 时，那个目录里同名的
-    # backup_* / _u盘旧存档_* 会被整个 rmtree 掉。
-    for root in dict.fromkeys([base, ROOT / "data"]):
-        for pat in ("backup_*", "engine.db.old_*", "engine.db-shm.old_*",
-                    "engine.db-wal.old_*"):
-            try:
-                for p in sorted(root.glob(pat)):
-                    # 第三十九轮（外部复查 #8b）：backup_* 只收真库备份，
-                    # 同名无关目录（如 backup_photos/）不进 purge 清单。
-                    if pat == "backup_*" and not _looks_like_db_backup(p):
-                        continue
-                    out.append(p)
-            except OSError:
-                pass
-    for root in dict.fromkeys([base, ROOT / "data", ROOT]):
-        try:
-            for p in sorted(root.glob("_u盘旧存档_*")):
-                if p not in out:
-                    out.append(p)
-        except OSError:
-            pass
-    return [p for p in out if p != db and p.exists()]
-
-
-async def cmd_reset(settings: Settings, purge: bool = False) -> int:
-    """清空两个人的全部经历，人格仍然来自 persona.json，不重新生成。"""
-    # B12：QQ 在线时拒绝 reset——wipe 与引擎写入并发会留下残影。
+    if not db.is_file() or db.is_symlink():
+        print(f'未执行清理。找不到可确认的项目数据库 {db}', file=sys.stderr)
+        return 7
     lock = _acquire_instance_lock(settings)
     if lock is None:
-        print("她正在 QQ 上运行：先关掉窗口再 reset。", file=sys.stderr)
+        print('未执行清理。无法取得实例锁，请关闭运行窗口并检查目录权限。', file=sys.stderr)
         return 6
-    # 第十五轮（外部审查 A2）：内存库上 reset 无意义（清的是空内存库），而
-    # --purge 会按 Path(":memory:").parent="." 去删项目根/data 下的真实历史
-    # 备份——"备份被删了，主记忆还在"。缺 key 自动 mock 会把 db 切成 :memory:，
-    # 这里直接拒绝，要求修好 DB_PATH/key 再来。
-    if settings.db_path == ":memory:":
-        _release_instance_lock(lock)
-        print("reset 需要持久库：当前是内存库（多半缺 API key 被自动 mock）。",
-              file=sys.stderr)
-        print("  修好 DB_PATH 或 DEEPSEEK_API_KEY 后重跑；这次什么都没删。",
-              file=sys.stderr)
-        return 7
-    store, llm, tzi = _open(settings)
+    store = None
+    committed = False
     try:
-        n = store.message_count()
-        try:
-            store.wipe_memory()
-            # 第十六轮补遗（B11）：记忆清空，"这段关系"从今天重新算起。
-            store.kv_set("known_since", time.time())
-        except RuntimeError as exc:
-            # 删到一半就回滚了：内存库和磁盘库都还是原来的，重跑一次就行。
-            print(f"\n{exc}\n", file=sys.stderr)
-            print("  这次什么都没删。等一会儿重跑一次 reset 就好。", file=sys.stderr)
-            return 5
-        # 第二十二轮（#6）：擦掉 engine.log（含历史对话原文）+ 轮转备份。
-        _scrub_engine_log(settings)
-        if not getattr(store, "_vacuum_ok", True):
-            print("\n[!] 清空时有其他程序开着库（DB 浏览器/status/体检等），物理擦除可能不净："
-                  "\n    旧数据页可能仍残留在 .db 文件里。关闭那些连接后重跑 reset 可彻底擦除。",
-                  file=sys.stderr)
-        try:
-            card = await persona.ensure(llm, store, settings.seed, settings.hint,
-                                        force=True, settings=settings)
-        except RuntimeError as exc:
-            # 记忆已经清了，人格又生成失败 —— 至少给一段人话，
-            # 别让用户在一屏 traceback 里猜"我是不是把她清没了"。
-            print(f"\n记忆已清空，但人格没重新生成成功：\n{exc}\n", file=sys.stderr)
-            print("  persona.json 还在的话她还是原来那个人；不在的话修好 key 再跑 "
-                  "python run.py init。", file=sys.stderr)
+        if not db.is_file() or db.is_symlink() or not cleanup.is_engine_db(db):
+            print(f'未执行清理。找不到可确认的项目数据库 {db}', file=sys.stderr)
+            return 7
+        store = Store(settings.db_path, readonly=True)
+        current = store.persona()
+        fixed = persona.read_fixed(settings)
+        card = current or fixed
+        if not card:
+            print('未执行清理。数据库和角色卡均无有效人格，请先恢复角色卡。', file=sys.stderr)
             return 4
-        print(f"已清空 {n} 条消息与全部记忆。")
-        print(f"她还是：{persona.summary_line(card)}（人格来自 {settings.persona_json}，没有变）")
-
-        stale = _stale_copies(settings)
-        if stale and purge:
-            print("\n清理磁盘上的历史副本：")
-            for p in stale:
-                try:
-                    if p.is_dir():
-                        shutil.rmtree(p)
-                    else:
-                        p.unlink()
-                    print(f"  已删除  {p}")
-                except OSError as exc:
-                    print(f"  删不掉  {p}（{exc}）")
-        elif stale:
-            print("\n注意：下面这些地方还有她的历史，reset 不会动它们：")
-            for p in stale:
-                kind = "目录" if p.is_dir() else "文件"
-                try:
-                    size = (sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
-                            if p.is_dir() else p.stat().st_size)
-                except OSError:
-                    size = 0
-                print(f"  [{kind}] {p}  ({size / 1024 / 1024:.1f} MB)")
-            print("\n  想连这些一起删：python run.py reset --purge")
-            print("  只想删其中一部分：手动删上面的路径就行，reset 之后删也不会影响她。")
-        return 0
-    finally:
-        await llm.aclose()
+        if current and fixed and persona._normalize(current) != fixed:
+            print('未执行清理。数据库与角色卡不一致，请核对后用 reload 应用文件或移走文件。',
+                  file=sys.stderr)
+            return 4
+        if not fixed:
+            print('[!] 固定角色卡缺失或无效，将保留数据库人格。请妥善保管数据库。', file=sys.stderr)
+        n = store.message_count()
+        files = cleanup.plan(settings, purge)
+        print(f'将重置 {db} 内的 {n} 条消息和共同经历，并清除库内 QQ / Telegram 绑定。')
+        print('重启后按 .env 的账号配置绑定。未预设时，请用要绑定的账号先发私聊。')
+        print(f'保留人格 {persona.summary_line(card)}')
+        for path in files.targets:
+            print(f'  将删除 {path}')
+        sys.stdout.flush()
+        if dry_run:
+            print('仅预览，未执行清理。')
+            return 7 if files.incomplete else 0
         store.close()
+        store = Store(settings.db_path)
+        store.wipe_memory(expected_card=card)
+        committed = True
+        complete = files.apply()
+        if not store._vacuum_ok:
+            print(f'[!] {db} 的 VACUUM 或 WAL 整理失败，可能残留旧数据页。', file=sys.stderr)
+            complete = False
+        if not complete:
+            print('部分完成。当前库记忆已重置，请检查上面列出的残留。', file=sys.stderr)
+            return 8
+        print('当前库记忆已重置，清单内文件已处理。')
+        return 0
+    except (OSError, sqlite3.Error, RuntimeError, ValueError, KeyboardInterrupt, asyncio.CancelledError) as exc:
+        print('主库已重置，后续清理失败。' if committed else '清理失败，请核对数据库状态。',
+              exc, file=sys.stderr)
+        return 8 if committed else 5
+    finally:
+        if store is not None:
+            store.close()
         _release_instance_lock(lock)
 
 
@@ -556,6 +469,7 @@ async def _cmd_qq_locked(settings: Settings) -> int:
 
     print("\n正在启动……她得先给自己排今天的事，第一次大概二三十秒，别关窗口。\n")
     try:
+        apply_owner_preset(store, settings.qq_owner_id)
         await engine.boot(settings.seed, settings.hint)
     except Exception as exc:
         print(f"\n启动失败：{type(exc).__name__}: {exc}", file=sys.stderr)
@@ -569,7 +483,7 @@ async def _cmd_qq_locked(settings: Settings) -> int:
     print(f"她在线了：{persona.summary_line(engine.card)}")
     print(describe(settings))
     print(f"  QQ 通道：{settings.qq_ws}")
-    print("  去 QQ 找她发消息。第一条发的人就是「他」。")
+    print("  去 QQ 找她发消息。没有预设或既有绑定时，首条符合条件的私聊会绑定账号。")
     print("=" * 62 + "\n")
 
     task = asyncio.create_task(qq_loop(engine, client))
@@ -593,10 +507,7 @@ async def _cmd_qq_locked(settings: Settings) -> int:
 
 
 async def cmd_preview(settings: Settings, which: str = "turn") -> int:
-    """把这一刻真正发给模型的提示词原样打印出来。
-
-    想确认"到底有没有写死台词"，看这个最直接。
-    """
+    """用当前数据和示例输入组装提示词，不创建模型客户端。"""
     from . import memory, prompts
     from .engine import Engine
 
@@ -604,11 +515,12 @@ async def cmd_preview(settings: Settings, which: str = "turn") -> int:
     # "preview 不改库"不再是口头承诺。库文件还不存在时退到内存库——
     # 反正没记忆可看，不能为了"看一眼"先建一个库。
     try:
-        store, llm, tzi = _open(settings, readonly=True)
+        store, _, tzi = _open(settings, readonly=True, with_model=False)
     except Exception:
-        store, llm, tzi = _open(Settings(**{**settings.__dict__,
-                                            "db_path": ":memory:"}))
-    eng = Engine(settings, store, llm, _NullTransport(), tzi)
+        print('无法读取配置的数据库，使用空库生成示例。', file=sys.stderr)
+        store, _, tzi = _open(Settings(**{**settings.__dict__,
+                                          "db_path": ":memory:"}), with_model=False)
+    eng = Engine(settings, store, None, _NullTransport(), tzi)
     try:
         await eng.boot(background=False, dry=True)
         scene = memory.assemble(eng, trigger="user", burst=["（示例）你现在在干嘛"])
@@ -626,9 +538,11 @@ async def cmd_preview(settings: Settings, which: str = "turn") -> int:
             user = prompts.speak_user(scene, {
                 "bubble_count": 2, "mood": "", "inner_thought": ""})
         elif which == "day":
-            from . import prompts as _p
-            system = _p.DAYPLAN_SYSTEM
-            user = _p.dayplan_user(scene.card, scene.date_str, scene.weekday, "", "")
+            from .schedule import SEASONS
+            system = prompts.DAYPLAN_SYSTEM
+            recent = eng.schedule._recent_blocks_text(scene.date_str)
+            season = SEASONS.get(eng.schedule.local_dt(scene.now_ts).month, "")
+            user = prompts.dayplan_user(scene.card, scene.date_str, scene.weekday, recent, season)
         elif which == "respond" or (unified and which == "turn"):
             system += "\n\n" + prompts.RESPOND_SYSTEM
             user = prompts.respond_user(scene)
@@ -650,7 +564,6 @@ async def cmd_preview(settings: Settings, which: str = "turn") -> int:
         print(f"字符数：system {len(system)}，user {len(user)}")
         return 0
     finally:
-        await llm.aclose()
         store.close()
 
 
@@ -665,6 +578,9 @@ class _NullTransport:
 async def cmd_check(settings: Settings) -> int:
     """填完 key 之后先跑这个，确认两条链路都通。"""
     print("检查配置……")
+    if not settings.mock and not settings.api_key:
+        print('  [x] DEEPSEEK_API_KEY 没填。仅检查其他项目时可显式加 --mock。', file=sys.stderr)
+        return 1
     # A7-check：她在线时只读检查，不写 check_at / 不跨进程迁移。
     lock = _acquire_instance_lock(settings)
     try:
@@ -705,11 +621,12 @@ async def _check_body(settings: Settings, store, llm, ok: bool) -> int:
                 # 把"其实通"误报成失败。用配置预算且至少 2000。
                 max_tokens=max(2000, int(getattr(settings, "max_tokens", 900))),
             )
-            print(f"  [v] DeepSeek 通（{settings.model}）：{reply[:40]}")
+            print(f"  [v] 主模型通（{settings.model}）：{reply[:40]}")
         except Exception as exc:
             print(f"  [x] DeepSeek 调用失败：{exc}")
             ok = False
 
+    telegram_ok = False
     # Telegram 按通道区分（B9）：没配 token 就跳过，不让 QQ-only 的
     # 检查整体失败。配了才查，查不通才算失败。
     if not settings.bot_token:
@@ -718,6 +635,7 @@ async def _check_body(settings: Settings, store, llm, ok: bool) -> int:
         api = TelegramAPI(settings.bot_token, proxy=settings.telegram_proxy)
         try:
             me = await api.call("getMe")
+            telegram_ok = True
             print(f"  [v] Telegram 通：@{me.get('username')}（{me.get('first_name', '')}）")
         except Exception as exc:
             print(f"  [x] Telegram 失败：{exc}")
@@ -772,12 +690,16 @@ async def _check_body(settings: Settings, store, llm, ok: bool) -> int:
     # 结论分通道说（2026-11-20）：QQ 非致命是设计，但"都通了"不能在 QQ 没通时
     # 还说——QQ 是主要阵地，那句话会把人骗去 python run.py qq 然后干瞪眼。
     if not ok:
-        print("\n上面有没通的，先修掉。")
-    elif not qq_ok:
-        print("\n文字链路都通了，可以 python run.py bot（或 console）。")
-        print("QQ 通道没通——想跑 python run.py qq，先把 NapCat 起来（一键启动.bat）。")
+        print("\n有检查项失败，请查看上方结果。")
+    elif settings.mock:
+        print("\n已完成非模型检查，真实模型尚未验证。")
     else:
-        print("\n都通了，可以 python run.py qq（或 bot）。")
+        commands = ['console']
+        if telegram_ok:
+            commands.append('bot')
+        if qq_ok:
+            commands.append('qq')
+        print('\n已验证主模型。可尝试：' + '、'.join(f'python run.py {cmd}' for cmd in commands))
     return 0 if ok else 1
 
 
@@ -988,15 +910,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--which", type=str, default="turn",
                         help="preview 打印哪一种：turn / respond / speak / proactive / day")
     parser.add_argument("--mock", action="store_true", help="强制使用离线假模型")
+    parser.add_argument('--new', action='store_true', help='init 时明确换人，保留记忆，须先移走角色卡')
+    parser.add_argument('--dry-run', action='store_true', help='仅预览 reset 清单')
     parser.add_argument("--purge", action="store_true",
-                        help="reset 时连磁盘上的历史副本一起删（备份目录、.old_ 迁移残留、U 盘旧存档）")
+                        help="reset 时一并清理当前库目录内可确认的独立数据库副本")
     parser.add_argument("--unstick", action="store_true",
                         help="journal 命令：解除全部隔离项（下一拍自动重试）")
     parser.add_argument("--env", type=str, default="", help="指定 .env 路径")
     args = parser.parse_args(argv)
+    if args.new and args.command != 'init':
+        parser.error('--new 只用于 init')
+    if (args.purge or args.dry_run) and args.command != 'reset':
+        parser.error('--purge 和 --dry-run 只用于 reset')
 
     try:
-        settings = config.load(Path(args.env) if args.env else None)
+        # 破坏性操作不能自动回退到另一个目录下的同名库。
+        settings = config.load(Path(args.env) if args.env else None,
+                               resolve_db=args.command not in {'reset', 'preview'})
+        if args.command in {'reset', 'preview'} and settings.db_path != ':memory:':
+            settings.db_path = str(ROOT / settings.db_path)
     except ValueError as exc:
         # .env 编码无法识别时 _parse_env_file 明确报错（不再 replace 静默乱码）。
         # 这是配置错误，不退内存库、不换新库；给一句人话后停。
@@ -1021,10 +953,13 @@ def main(argv: list[str] | None = None) -> int:
             return 5
     if args.mock:
         settings.mock = True
-    setup_logging(settings)
-
     if settings.data_note:
         print(f"\n[!] {settings.data_note}\n", file=sys.stderr)
+
+    # reset 无需模型或密钥，且在拿锁和校验人格前不能打开、轮转日志。
+    if args.command == 'reset':
+        return asyncio.run(cmd_reset(settings, purge=args.purge, dry_run=args.dry_run))
+    setup_logging(settings, file_log=args.command != 'preview')
 
     # 真实外部通道绝不隐式使用 Echo：否则缺 key 时会把 [mock] 测试文本
     # 发给真实联系人。mock 只允许本地 console / sim / preview 等命令。
@@ -1033,7 +968,7 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         return 2
 
-    if not settings.mock and not settings.api_key:
+    if args.command not in {'reload', 'preview', 'check'} and not settings.mock and not settings.api_key:
         print("还没有 DEEPSEEK_API_KEY。现在可以先用离线假模型跑通：加 --mock 参数。", file=sys.stderr)
         print("真实对话请把 key 写进 .env。", file=sys.stderr)
         # 以前这里静默降级，人还以为是真人在回。明说一句。
@@ -1045,9 +980,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.command == "init":
-            return asyncio.run(cmd_init(settings))
-        if args.command == "reset":
-            return asyncio.run(cmd_reset(settings, purge=args.purge))
+            return asyncio.run(cmd_init(settings, new=args.new))
         if args.command == "reload":
             return asyncio.run(cmd_reload(settings))
         if args.command == "memory":

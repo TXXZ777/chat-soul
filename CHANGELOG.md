@@ -1,5 +1,12 @@
 # 更新日志（CHANGELOG）
 
+## [v1.0.3] - 2026-12-13
+
+- `init` 恢复已有角色卡，`init --new` 明确换人。统一人格校验，提示数据库与固定文件的保存状态。
+- `reset` 本地校验后事务清理，保留人格，清除库内账号绑定以便重新绑定。新增 `--dry-run`，收紧 `--purge` 范围，批处理和命令行区分部分完成与失败。
+- 新增隐私说明、发布依赖快照、Windows CI 和发布专项测试。
+- QQ 启动时应用预设绑定，终端支持静默控制指令。`check` 明确区分模型检查成功和跳过，`preview` 离线组装示例提示词。
+
 ## [v1.0.2] - 2026-12-12
 
 - **默认人格重写**：`persona.example.json` 写到真实密度（自述 457 字、说话手感 232 字、作息 176 字、10 条规则），不再是纸片人。
@@ -12,14 +19,14 @@
 ### 修复
 - **图片 HTTPS 取图（IP 字面量 CDN）**：NapCat/QQ 的图片 CDN 有时返回 `https://<IP>:443/...`，证书签给域名，严格 hostname 校验会失败，图片只留下 `[图片]` 占位。现在仅对 IP 字面量放宽 hostname 校验（`check_hostname=False`），证书链仍按系统 CA 校验（`CERT_REQUIRED`），不是 `verify=False`；域名链接继续使用原始 URL 严格校验，不做 IP 改写。自检新增两条断言覆盖 IP/域名判定与证书链校验。
 
-## [v1.0.0] - 开源首版整理（Open-Source Release）
+## [v1.0.0] - 源码公开首版整理（Source Available）
 
 面向 GitHub 公开发布完成的整理与产品化调整：
 
 - **可定制人格开箱流程**：移除原本固化的默认示例人物，提供可编辑的 `persona.md` 底稿模板与 `persona.example.json` 字段参考，支持 `python run.py init` 一键创生与 `reload` 热更新。
 - **QQ（NapCat）解耦引导**：仓库不捆绑第三方 NapCat 二进制运行时；完善 `README.md` 与 Windows 启动脚本，当本地缺少 `qq/napcat-dist` 时给出清晰接入指引，并支持直接连接外部已运行的 OneBot 11 正向 WebSocket。
 - **文档体系重组**：整合工程介绍、设计哲学、取舍与边界至 `README.md` 与 `DESIGN.md`；清理本地绝对路径、测试夹具个人词条与运行时锁文件跟踪。
-- **许可与自动化校验**：引入 `PolyForm Noncommercial License 1.0.0` 非商业开源协议，新增 GitHub Actions 离线自检工作流（`.github/workflows/ci.yml`）。
+- **许可与自动化校验**：引入 `PolyForm Noncommercial License 1.0.0` 非商业许可证，新增 GitHub Actions 离线自检工作流（`.github/workflows/ci.yml`）。
 
 ---
 

@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from . import util
+from . import persona as persona_mod, util
 from . import weight as weight_mod
 
 log = logging.getLogger("engine.store")
@@ -671,9 +671,16 @@ class Store:
     # ---------------- 人格 ---------------- #
     def persona(self) -> dict | None:
         row = self.db.execute("SELECT card FROM persona WHERE id=1").fetchone()
-        return _loads(row["card"]) if row else None
+        card = _loads(row["card"]) if row else None
+        return card if persona_mod._looks_valid(card) else None
+
+    def has_persona(self) -> bool:
+        """区分首次启动与库里有一张损坏的卡，后者不能自动换人。"""
+        return self.db.execute("SELECT 1 FROM persona WHERE id=1").fetchone() is not None
 
     def save_persona(self, card: dict, version: int = 1) -> None:
+        if not persona_mod._looks_valid(card):
+            raise ValueError('人格不完整，拒绝写入数据库')
         self.db.execute(
             "INSERT INTO persona(id, created, version, card) VALUES(1,?,?,?) "
             "ON CONFLICT(id) DO UPDATE SET card=excluded.card, version=excluded.version",
@@ -2440,8 +2447,8 @@ class Store:
         return len(ids)
 
     # ---------------- 重置 ---------------- #
-    def wipe_memory(self) -> None:
-        """把她和他的全部经历清空，只留人格。用于"重新认识一次"。
+    def wipe_memory(self, *, expected_card: dict | None = None) -> None:
+        """清除经历和账号绑定，保留人格及通道接收进度和去重信息。
 
         不只是 DELETE：SQLite 的 DELETE 只把页标成空闲，原文还留在文件里
         （用 strings 就能捞出来）。所以这里开 secure_delete、删完再 VACUUM，
@@ -2452,57 +2459,31 @@ class Store:
         except Exception:
             pass     # 某些精简编译的 sqlite 没有这个 pragma，不影响功能
 
-        failed: list[str] = []
-        for table in ("message", "fact", "episode", "user_model", "relationship",
-                      "style_note", "outbox", "turn_log", "life_event", "schedule",
-                      "journal", "day_index"):
-            try:
-                self.db.execute(f"DELETE FROM {table}")
-            except Exception as exc:
-                failed.append(f"{table}（{type(exc).__name__}: {exc}）")
-        # kv 里除了"绑定了谁"和"拉到哪了"，其余都是记忆的残影：
-        # state（心情/体力）、user_model_prev（以前的样子）、reflect_count、
-        # ever_her（"她说过话"这个标记也得清 —— 不清的话 reset 之后
-        # "第一次照面不许装死"那条兜底会失效，第一条消息可能石沉大海）。
-        # journal_* 也必须清：不清的话旧日记/周记/35记 会在 reset 后继续
-        # 渲染进提示词（"清空全部记忆"成了假话），旧 35记 还会通过沉淀
-        # 把旧认识一点点喂回崭新的画像；旧的退避/隔离名单也会拖累新生活。
-        for key in ("state", "user_model_prev", "reflect_count", "ever_her",
-                    "last_consolidate_msg_id", "last_consolidate_ts",
-                    "last_consolidate_fail_ts",
-                    "last_compress_ts", "last_compact_msg_id",
-                    "consolidate_count", "last_prune_ts",
-                    "journal_next_try", "journal_fail_streak",
-                    "journal_day_fails", "journal_stuck_days",
-                    "journal_day_none_fails",
-                    "consolidate_chunk_fails",
-                    "journal_batch_fails", "journal_stuck_batches",
-                    "journal_arc_fails", "journal_stuck_arcs",
-                    "known_since",
-                    # 第二十一轮（独立审查 P2-5）：reset 也清主人绑定，否则旧 owner
-                    # 残留，预设 QQ_OWNER_ID 永远覆盖不了（只能手改库）。
-                    "qq_owner",
-                    # 第二十二轮（B11）：Telegram 的 owner_chat_id 也属于身份绑定，
-                    # 与 qq_owner 对称清掉；否则重置后第一个发消息的人绑不上。
-                    "owner_chat_id",
-                    "day_index_built", "day_index_sig"):
-            try:
-                self.db.execute("DELETE FROM kv WHERE k=?", (key,))
-            except Exception as exc:
-                failed.append(f"kv.{key}（{type(exc).__name__}: {exc}）")
-        if failed:
-            # 一张表没删掉就整体回滚：宁可"什么都没清"，也不能留下删了一半的
-            # 库——后面那步 VACUUM 会把这个半清状态压实，再也回不去了。
-            # （锁/IO 抖动时重跑一次 reset 就行，数据还是原来的。）
-            try:
-                self.db.rollback()
-            except Exception:
-                pass
-            log.error("清空记忆失败，已回滚：%s", "；".join(failed))
-            raise RuntimeError("清空记忆失败（已回滚，数据还是原来的）："
-                               + "；".join(failed))
-        # wipe 自己管理 rollback/commit/VACUUM，不走 _commit（VACUUM 不能在事务里）。
-        self.db.commit()
+        if self._tx_depth:
+            raise RuntimeError('清空记忆需要独立事务')
+        with self.unit_of_work():
+            if expected_card is not None:
+                # reload 可在线运行。拿到写锁后再核对，防止预检后角色被切换。
+                current = self.persona()
+                if current is None:
+                    self.save_persona(expected_card, version=int(expected_card.get('version', 2)))
+                elif current != expected_card:
+                    raise RuntimeError('预检后数据库人格已改变，未执行清理')
+            for table in ('message', 'fact', 'episode', 'user_model', 'relationship',
+                          'style_note', 'outbox', 'turn_log', 'life_event', 'schedule',
+                          'journal', 'day_index'):
+                self.db.execute(f'DELETE FROM {table}')
+            # 允许重新绑定账号，同时保留接收进度和去重记录，避免重放旧消息。
+            keys = ('state', 'user_model_prev', 'reflect_count', 'ever_her',
+                    'last_consolidate_msg_id', 'last_consolidate_ts', 'last_consolidate_fail_ts',
+                    'last_compress_ts', 'last_compact_msg_id', 'consolidate_count', 'last_prune_ts',
+                    'journal_next_try', 'journal_fail_streak', 'journal_day_fails',
+                    'journal_stuck_days', 'journal_day_none_fails', 'consolidate_chunk_fails',
+                    'journal_batch_fails', 'journal_stuck_batches', 'journal_arc_fails',
+                    'journal_stuck_arcs', 'weight_cursor', 'day_index_built', 'day_index_sig',
+                    'qq_owner', 'owner_chat_id')
+            self.db.executemany('DELETE FROM kv WHERE k=?', [(key,) for key in keys])
+            self.kv_set('known_since', time.time())
 
         # VACUUM 会把空页真正还给文件系统 —— 不压这一步，db 文件还是那么大，
         # 原文也还躺在里面。
@@ -2516,20 +2497,18 @@ class Store:
         except Exception as exc:
             self._vacuum_ok = False
             log.warning("VACUUM 没跑成（可能有并发读连接/文件占用）：数据已删，但旧页可能"
-                        "仍残留在文件里，物理擦除不净。关闭其他连接后重跑 reset 可彻底擦除：%s", exc)
+                        "仍残留在文件里，请关闭其他连接后重试：%s", exc)
         # 第二十二轮（#2）：VACUUM 成功≠擦净——WAL 模式下旧页要 checkpoint 才清，
         # 并发读连接会挡住 checkpoint（VACUUM 不抛错但旧页仍在主文件）。强制 TRUNCATE
         # checkpoint 并查返回 (busy, log, checkpointed)：busy≠0 或没清完 → 标记不净。
         if self._vacuum_ok:
             try:
                 row = self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-                busy = int(row[0]) if row else 0
-                log_pages = int(row[1]) if row else 0
-                ckpt = int(row[2]) if row else 0
+                busy, log_pages, ckpt = map(int, row)
                 if busy != 0 or log_pages != ckpt:
                     self._vacuum_ok = False
                     log.warning("WAL checkpoint 被挡/未清完（busy=%s log=%s checkpointed=%s）："
-                                "旧页可能仍残留在主文件，关闭其他读连接后重跑 reset 可彻底擦除",
+                                "旧页可能仍残留在主文件，请关闭其他读连接后重试",
                                 busy, log_pages, ckpt)
             except Exception as exc:
                 self._vacuum_ok = False

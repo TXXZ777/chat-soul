@@ -742,6 +742,15 @@ async def _attach_image_descriptions(engine, text: str, message) -> str:
     return "".join(rebuilt)
 
 
+def apply_owner_preset(store, preset: int) -> int | None:
+    owner = store.kv_get("qq_owner")
+    if preset and int(owner or 0) != preset:
+        store.kv_set("qq_owner", preset)
+        log.info("按预设 QQ_OWNER_ID 绑定主人 QQ=%s", preset)
+        return preset
+    return int(owner) if owner else None
+
+
 async def _catch_up(engine, client: OneBotClient) -> bool:
     """重连之后补上断线期间他发的消息。
 
@@ -1080,17 +1089,9 @@ async def _handle(engine, client: OneBotClient, data: dict) -> None:
     # 以前先写标记再处理——处理到一半崩掉，补漏机制因 _seen 跳过这条，
     # 它就永久丢了。后移之后，崩了还能靠重连补漏捞回来。
 
-    owner = store.kv_get("qq_owner")
-    # 第十四轮（外部审查 B6）：预设主人 QQ_OWNER_ID 优先于"先到先得"。
-    # 第二十一轮（独立审查 P2-5）：预设真正优先——配了它就以它为准，覆盖任何
-    # 旧绑定（原来 `if not owner and preset` 只在空库生效，已被陌生人绑定就覆盖
-    # 不了，与"预设优先"的注释不符）。默认 0 时行为不变（第一个私聊的人绑定为主人）。
     preset = int(getattr(getattr(engine, "settings", None), "qq_owner_id", 0) or 0)
-    if preset and int(owner or 0) != preset:
-        owner = preset
-        store.kv_set("qq_owner", preset)
-        log.info("按预设 QQ_OWNER_ID 绑定主人 QQ=%s", preset)
-    if owner and int(owner) != user_id:
+    owner = apply_owner_preset(store, preset)
+    if owner and owner != user_id:
         log.info("忽略非主人 QQ %s", user_id)
         return
     if not owner:

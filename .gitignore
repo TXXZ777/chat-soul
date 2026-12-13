@@ -10,6 +10,11 @@ __pycache__/
 *.pyc
 *.tmp
 *.log
+*.log.*
+*.sqlite*
+backup_*/
+persona.json.*
+.env-*
 *.db*
 .her-qq.lock
 .probe

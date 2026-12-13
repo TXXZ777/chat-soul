@@ -3,9 +3,9 @@
 你（AI 代理）的任务：在用户本机安装并运行 **chat-soul**（一个本地 AI 陪伴引擎）。
 
 仓库：<https://github.com/TXXZ777/chat-soul>
-模型走云端 API，不需要 GPU，不需要容器。
+使用云端模型时，本机无需 GPU 或容器。也可配置本地 Ollama。
 
-执行前先读仓库根目录的 `README.md` 与 `.env.example`。
+执行前先读 `README.md`、`PRIVACY.md` 与 `.env.example`，配置前向用户说明远程模型会收到哪些数据。
 
 ---
 
@@ -38,13 +38,13 @@ cd chat-soul
 ### 2. 安装依赖
 
 ```bash
-python3 -m pip install -r requirements.txt
+python3 -m pip install -r requirements-lock.txt
 ```
 
-- Windows 用 `py -3 -m pip install -r requirements.txt`；
+- Windows 用 `py -3 -m pip install -r requirements-lock.txt`。
 - 若 **Pillow** 编译失败：`pip install --only-binary=:all: pillow`，
   或先装系统图形库（Linux：`libjpeg-dev zlib1g-dev`）；
-- 依赖共 4 个：`httpx`、`websockets`、`Pillow`、`tzdata`。
+- 直接依赖共 4 个，另有间接依赖。
 
 ### 3. 配置 .env
 
@@ -55,7 +55,7 @@ cp .env.example .env      # Windows: copy .env.example .env
 向用户询问并填入：
 
 ```text
-DEEPSEEK_API_KEY=用户的_API_KEY        # 必填，任何 OpenAI 兼容接口都行
+DEEPSEEK_API_KEY=用户的_API_KEY        # 主模型配置。远程接口需兼容 Chat Completions
 DEEPSEEK_BASE_URL=                     # 默认 https://api.deepseek.com
 DEEPSEEK_MODEL=                        # 默认 deepseek-flash
 TZ=Asia/Shanghai
@@ -77,12 +77,12 @@ cp persona.example.json persona.json   # 用示例人格，之后手动改
 python3 run.py init
 ```
 
-想要自定义角色：编辑 `persona.md` 后再 `init`。
+首次创建可先编辑 `persona.md`。迁移时先核对数据库和固定卡，避免复制示例覆盖已有角色。普通 `init` 优先恢复已有角色。换人请由用户按 README 中的 `init --new` 流程操作。
 
 ### 5. 验证（三道，全过才算装好）
 
 ```bash
-python3 run.py check           # 期望：数据库可写、exit 0，且出现 [v] DeepSeek 通
+python3 run.py check           # 核对数据库状态、退出码 0 和 [v] 主模型通
 python3 自检.py                 # 期望：全部通过（900+ 项，纯离线，不需要网络）
 python3 run.py console --mock  # 期望：能和离线假模型对话；输入 /quit 退出
 ```
@@ -116,15 +116,14 @@ Telegram 只需 bot token，配置最简单，适合第一次使用。
    - QQ/Telegram 通道：`启动QQ.bat` / `python run.py bot`；
    - 停止 = 关掉那个窗口。
 2. **记忆存在哪、怎么备份**
-   - 全部记忆 = `data/engine.db` 一个文件；备份它 = 备份她的全部记忆；
-   - 日志 = `data/engine.log`。
+   - 用 `python run.py status` 核对实际数据库位置。迁移与备份按 README 的说明处理数据库、仍存在的 SQLite 附属文件及固定角色卡。
+   - 运行日志在库目录下的 `engine.log` 及轮转文件中。
 3. **这个软件是干什么的、有什么特点**
    - 读 `README.md` 总结：一个住在你电脑里的 AI 陪伴角色，有自己的生活、记忆、情绪；
-   - 记忆存在本地数据库（`data/engine.db`），不上传；但对话内容会发送到你配置的
-     模型服务（云端 API）——这是她"思考"的来源。
+   - 记忆库存放在本地。模型请求可能包含聊天原文、画像、日记和图片，请结合 `PRIVACY.md` 核对服务端的数据处理政策。
 4. **设计上做了哪些取舍**
    - 读 `DESIGN.md` 总结，用大白话讲 2~3 条最要紧的：
-     例如"她不秒回、会等一会儿再答""记忆不删原话但会自己整理""不写死台词"等。
+     例如「她可能等一会儿再答」「原话整理后，符合条件的低权重消息可能清理」「正式对话由模型生成」。
 5. **注意事项**
    - 许可是 PolyForm Noncommercial（非商业），商用要联系作者；
    - QQ 通道要用 NapCat，有账号风险；
@@ -144,16 +143,16 @@ Telegram 只需 bot token，配置最简单，适合第一次使用。
 | `persona.json` 不存在 / 人格不对 | 第 4 步 |
 | Pillow 装不上 | `pip install --only-binary=:all: pillow` |
 | 中文乱码 | Windows 终端用 UTF-8；Linux 设 `LANG=C.UTF-8` |
-| `run.py check` 显示离线假模型（mock） | 忘填 `DEEPSEEK_API_KEY`：补上再跑，必须看到 `[v] DeepSeek 通` 才算 API 验证过 |
+| `run.py check` 提示缺少密钥或跳过模型 | 核对 `DEEPSEEK_API_KEY`、`MOCK` 和 `--mock`。看到 `[v] 主模型通` 才表示验证了模型 |
 | `run.py check` 报 QQ 通道没通 | 非致命：只打 `[-]`，exit 0，本地 console 不受影响 |
 | `run.py check` 报 Telegram 连不上 | 若 `.env` 填了 token 却连不上，check 会返回 1：清空 token 或修 token |
-| `run.py preview` 里看不到人格（【你自己】） | 连 `persona.json` 都没建时才会这样：先做第 4 步 |
+| `run.py preview` 里看不到人格（【你自己】） | 核对固定卡是否有效、配置的库是否可读。两处都缺少有效人格时按第 4 步处理 |
 
 ## 数据位置
 
-- **全部记忆** = `data/engine.db`（单个 SQLite 文件，备份它即可）
-- 运行日志 = `data/engine.log`
-- 人格 = `persona.json`
+- 记忆库默认在 `data/engine.db`，可用 `DB_PATH` 配置。
+- 运行日志在实际库目录下。
+- 固定人格默认在 `persona.json`，库里也有人格副本。
 
 ## 许可
 

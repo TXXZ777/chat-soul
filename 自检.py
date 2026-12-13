@@ -24,7 +24,7 @@
 用法
 ----
     python 自检.py
-退出码：0 全过；1 有项没过（可以直接挂进 CI 或 pre-commit）。
+退出码：0 全过，1 有项没过，2 环境缺件导致整节跳过。
 """
 
 from __future__ import annotations
@@ -1050,7 +1050,7 @@ def t_guards() -> None:
           persona_mod._looks_valid({"name": "林小满", "self": "x" * 100,
                                     "voice": "y" * 30}))
 
-    # persona.json 在但坏了：force（reset）也不豁免——必须停下，不许
+    # persona.json 在但坏了：force 也不豁免——必须停下，不许
     # 静默生成新人覆盖原卡。这条保护曾在目录重组时丢失（not force 豁免
     # 复活），重放后钉在这里：拆掉豁免条件就红灯。
     import json as _json
@@ -1083,12 +1083,12 @@ def t_guards() -> None:
                 asyncio.run(_ensure_force())
             except RuntimeError:
                 raised = True
-            check("persona：坏文件 + force=True 也停下（reset 不静默换人）", raised)
+            check("persona：坏文件 + force=True 也停下", raised)
             check("persona：坏文件没被覆盖、模型没被调用",
                   bad.read_text(encoding="utf-8") == "{ 坏了" and llm_b.calls == 0)
             stb.close()
 
-            # 好文件 + force=True：reset 照常载入固定人格（别把正常路径修坏）
+            # 好文件 + force=True：照常载入固定人格
             good = Path(td) / "persona.json"
             good.write_text(_json.dumps({"name": "林小满", "self": "我还是我。"},
                                         ensure_ascii=False), encoding="utf-8")
@@ -1101,7 +1101,7 @@ def t_guards() -> None:
                                                 force=True, settings=sg)
 
             card_g = asyncio.run(_ensure_good())
-            check("persona：好文件 + force=True 照常载入（reset 没被修坏）",
+            check("persona：好文件 + force=True 照常载入",
                   card_g.get("name") == "林小满")
             stg.close()
 
@@ -3071,8 +3071,9 @@ def t_bc_regressions() -> None:
         s = config.Settings()
         s.mock = True
         s.bot_token = ""
-        s.qq_ws = "ws://127.0.0.1:9"   # 死端口：快速拒绝，不碰真实 NapCat
-        return await app_mod._check_body(s, st, _StubLLM(), True)
+        from unittest.mock import patch
+        with patch.object(app_mod.OneBotClient, 'connect', side_effect=ConnectionError('offline')):
+            return await app_mod._check_body(s, st, _StubLLM(), True)
 
     rc = asyncio.run(_check_qq_only())
     check("B9：QQ-only 配置下 check 不因缺 Telegram token 失败", rc == 0, rc)
@@ -4892,6 +4893,7 @@ def t_round10_review() -> None:
     with _tempfile.TemporaryDirectory() as td:
         s = config.Settings()
         s.db_path = str(Path(td) / "engine.db")
+        store_mod.Store(s.db_path).close()
         held = app_mod._acquire_instance_lock(s)
         rc = asyncio.run(app_mod.cmd_reset(s))
         check("B12：锁被占时 reset 拒绝（返回6）", rc == 6, rc)
@@ -5282,7 +5284,7 @@ def t_v1_baseline_fixes() -> None:
     # ---- B3：人格以 store 为准（reload 对跑着的引擎生效） ----
     async def _ensure_day():
         st = store_mod.Store(":memory:")
-        st.save_persona({"name": "新人格"})
+        st.save_persona({"name": "新人格", "self": "我是新人格。"})
         ensured = []
         spawned = []
 
@@ -5302,12 +5304,12 @@ def t_v1_baseline_fixes() -> None:
 
     ensured, card_after = asyncio.run(_ensure_day())
     check("B3：ensure_day 以 store 人格为准（reload 生效）",
-          ensured == [{"name": "新人格"}] and card_after == {"name": "新人格"},
+          ensured == [{"name": "新人格", "self": "我是新人格。"}] and card_after == ensured[0],
           (ensured, card_after))
 
     async def _consol_persona():
         st = store_mod.Store(":memory:")
-        st.save_persona({"name": "新人格"})
+        st.save_persona({"name": "新人格", "self": "我是新人格。"})
         for i in range(6):
             st.add_message("user", f"话{i}")
         captured = []
@@ -5527,28 +5529,19 @@ def t_v1_baseline_fixes() -> None:
 
     # ---- 第二十二轮补遗（独立复查 F1–F5，qwen 子代理抓出）----
     import tempfile as _tf22
-    # F1：reset 成功路径不再 NameError（app.py 补 import time）。
+    # F1：reset 成功路径重设认识时间，使用独立的数据库人格。
     with _tf22.TemporaryDirectory() as td22:
         s22 = config.Settings()
         s22.db_path = str(Path(td22) / "engine.db")
-        s22.mock = True
-
-        # cmd_reset 成功路径会调 _scrub_engine_log 重建真日志句柄，Windows 下锁住
-        # 临时目录→清理 PermissionError→整节跳过。测试期间换空壳避免真句柄。
-        class _NullFH22f(logging.NullHandler):
-            def __init__(self, *a, **k):
-                super().__init__()
-
-        _oldRFH22f = app_mod.RotatingFileHandler
-        app_mod.RotatingFileHandler = _NullFH22f
-        try:
-            rc22 = asyncio.run(app_mod.cmd_reset(s22))
-        finally:
-            app_mod.RotatingFileHandler = _oldRFH22f
+        s22.persona_json = str(Path(td22) / 'persona.json')
+        st22 = store_mod.Store(s22.db_path)
+        st22.save_persona({'name': '阿禾', 'self': '我话很少。'})
+        st22.close()
+        rc22 = asyncio.run(app_mod.cmd_reset(s22))
         st22 = store_mod.Store(s22.db_path, readonly=True)
         ks22 = st22.kv_get("known_since")
         st22.close()
-    check("22：F1 reset 成功路径不崩（返回0/4，非 NameError）", rc22 in (0, 4), rc22)
+    check("22：F1 reset 成功返回0", rc22 == 0, rc22)
     check("22：F1 reset 后 known_since 已重设", bool(ks22), ks22)
 
     # F2：TG update_id 与 message_id 分空间判重——新 update_id 撞旧 msg_id 不丢消息。
@@ -6812,12 +6805,12 @@ def t_v1_baseline_fixes() -> None:
     with _tf40.TemporaryDirectory(dir=os.environ.get("TEMP")) as _td40b:
         _root40 = Path(_td40b)
         (_root40 / "backup_zzreal").mkdir()
-        (_root40 / "backup_zzreal" / "engine.db").write_bytes(b"x")
+        store_mod.Store(str(_root40 / "backup_zzreal" / "engine.db")).close()
         (_root40 / "backup_zzphotos").mkdir()
         (_root40 / "backup_zzphotos" / "a.jpg").write_bytes(b"x")
         _s40 = config.Settings()
         _s40.db_path = str(_root40 / "engine.db")
-        _got40 = {p.name for p in app_mod40._stale_copies(_s40)}
+        _got40 = {p.parent.name for p in app_mod40.cleanup.plan(_s40, True).targets}
     check("40：purge 只认真库备份（无关 backup_* 不碰）",
           "backup_zzreal" in _got40 and "backup_zzphotos" not in _got40,
           _got40)
@@ -7562,18 +7555,7 @@ def t_v1_baseline_fixes() -> None:
         logp22.write_text("发出：秘密原文\n", encoding="utf-8")
         (Path(td22c) / "engine.log.1").write_text("旧备份", encoding="utf-8")
 
-        # 测试期间把 RotatingFileHandler 换空壳：_scrub_engine_log 会重建一个真
-        # 文件句柄，Windows 下锁住临时目录里的 engine.log→清理时 PermissionError→整节跳过。
-        class _NullFH22(logging.NullHandler):
-            def __init__(self, *a, **k):
-                super().__init__()
-
-        _oldRFH22 = app_mod.RotatingFileHandler
-        app_mod.RotatingFileHandler = _NullFH22
-        try:
-            app_mod._scrub_engine_log(s22c)
-        finally:
-            app_mod.RotatingFileHandler = _oldRFH22
+        app_mod.cleanup.plan(s22c, False).apply()
         check("22：#6 reset 擦 engine.log 原文",
               (not logp22.exists()) or logp22.read_text(encoding="utf-8") == "")
         check("22：#6 reset 擦轮转备份", not (Path(td22c) / "engine.log.1").exists())
@@ -7935,7 +7917,7 @@ def t_v1_baseline_fixes() -> None:
     st_b19.close()
     # B11 功能性：reset 设 known_since 后认识天数重算（身份生日不变）。
     st_b11 = store_mod.Store(":memory:")
-    st_b11.save_persona({"name": "她"})
+    st_b11.save_persona({"name": "阿禾", "self": "我话很少。"})
     st_b11.db.execute("UPDATE persona SET created=? WHERE id=1",
                       (time.time() - 90 * 86400,))
     st_b11._commit()
@@ -8180,7 +8162,7 @@ def t_v1_baseline_fixes() -> None:
         check("21：P2-4 只读空库不在磁盘建文件",
               not (Path(td21) / "还没初始化.db").exists())
 
-    # P2-5：预设 QQ_OWNER_ID 覆盖旧绑定 + reset 清 qq_owner。
+    # P2-5：预设 QQ_OWNER_ID 覆盖旧绑定，reset 后也允许重新绑定。
     class _PStore21:
         def __init__(self):
             self.kv = {}
@@ -8228,8 +8210,7 @@ def t_v1_baseline_fixes() -> None:
     st_q21 = store_mod.Store(":memory:")
     st_q21.kv_set("qq_owner", 123)
     st_q21.wipe_memory()
-    check("21：P2-5 reset 清 qq_owner（预设可重新生效）",
-          st_q21.kv_get("qq_owner", None) is None)
+    check("21：P2-5 reset 清除 qq_owner", st_q21.kv_get("qq_owner") is None)
     st_q21.close()
 
     # ---- 第二十一轮 Batch2：B8 dayplan 网关补全 + legacy 主动框架对齐 ----
@@ -8313,7 +8294,7 @@ def t_v1_baseline_fixes() -> None:
     # ---- 第十四轮（外部审查）：人格取卡/排序/残键/wipe/索引签名 ----
     # A1/A2：journal 取卡 store 优先（与 ensure_day/reflect 的 B3 口径对齐）。
     st_p = store_mod.Store(":memory:")
-    st_p.save_persona({"name": "新人格"})
+    st_p.save_persona({"name": "新人格", "self": "我是新人格。"})
     eng_p = SimpleNamespace(store=st_p, card={"name": "旧人格"})
     ps = journal_mod._persona_system(eng_p)
     check("A1：journal 人格以 store 为准（reload 当天日记用新人格）",
@@ -9115,7 +9096,10 @@ def main() -> int:
             print("  ·", x)
         print("=" * 62)
         return 1
-    print(f"{TOTAL} 项全过。代码没坏。")
+    if skipped:
+        print(f"已执行的 {TOTAL} 项通过，自检不完整。")
+        return 2
+    print(f"{TOTAL} 项全过。")
     print("像不像人，自检答不了——去 python run.py console 跟她聊两句。")
     print("=" * 62)
     return 0

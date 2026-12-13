@@ -13,6 +13,7 @@ import uuid
 
 from . import memory, planner, responder, util, writer
 from .config import describe
+from .engine import COMMANDS
 
 
 class ConsoleTransport:
@@ -102,6 +103,7 @@ async def run_console(engine) -> None:
     _p(describe(settings))
     _p("-" * 62)
     _p("命令：/state  /day  /tick  /force  /log  /quit")
+    _p("静默控制（独立模式）：/pause  /resume  /clearq  /status")
     _p("=" * 62)
 
     # B9：观察者（QQ 在线）不跑后台心跳/outbox，避免跨进程写 state 互相覆盖。
@@ -151,6 +153,12 @@ async def run_console(engine) -> None:
             if cmd == "/log":
                 for row in engine.store.recent_logs(20):
                     _p(f"{util.clock_str(row['ts'], engine.tzi)} [{row['kind']}] {row['note']}")
+                continue
+            if cmd in COMMANDS:
+                if engine.standalone:
+                    await engine.handle_command(line, None)
+                else:
+                    _p("（观察者模式：请在正在运行的聊天通道中执行）")
                 continue
             _p("（未知命令）")
             continue

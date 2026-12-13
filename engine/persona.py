@@ -15,9 +15,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
+import uuid
 from pathlib import Path
 
-from . import prompts
 from .util import squash
 
 log = logging.getLogger("engine.persona")
@@ -51,17 +52,17 @@ def card_path(settings) -> Path:
 
 
 def read_fixed(settings) -> dict | None:
-    """读固定人格文件。读不到或坏掉就返回 None（不抛异常，不阻断启动）。"""
+    """读固定人格文件；结构和有效性均使用统一的人格校验。"""
     path = card_path(settings)
-    if not path.exists():
-        return None
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return None
     except Exception as exc:
         log.warning("persona.json 读不了：%s", exc)
         return None
-    if not isinstance(data, dict) or not str(data.get("name") or "").strip():
-        log.warning("persona.json 结构不对，忽略")
+    if not _looks_valid(data):
+        log.warning("%s 人格不完整，忽略", path)
         return None
     return _normalize(data)
 
@@ -77,8 +78,13 @@ def _looks_valid(card: dict) -> bool:
     以前要求 self>=80 字、voice>=20 字 —— 你要是故意让模型写一个"话很少的人"，
     会被自己这张卡拒掉（RuntimeError），而那不是坏输出，是你想要的人。
     """
-    name = str(card.get("name") or "").strip()
-    self_text = str(card.get("self") or "").strip()
+    if not isinstance(card, dict) or not all(isinstance(card.get(k), str) for k in ('name', 'self')):
+        return False
+    version = str(card.get('version', 2))
+    if not version.isdecimal() or len(version) > 9:
+        return False
+    name = card['name'].strip()
+    self_text = squash(card['self'], 4000)
     if not name or name == "她":         # "她"是 _normalize 的兜底值
         return False
     if len(self_text) < 4:               # 连一句话都没有 —— 空卡 / 垃圾
@@ -86,18 +92,41 @@ def _looks_valid(card: dict) -> bool:
     return True
 
 
-def write_fixed(settings, card: dict) -> None:
+def write_fixed(settings, card: dict) -> bool:
     path = card_path(settings)
+    if not _looks_valid(card):
+        return False
+    tmp = None
     try:
         # 第十七轮补遗（C21/B18）：原子写——先写临时文件再 os.replace，避免
         # 写入中途断电/崩溃留下半截 persona.json（固定人格是最高优先级）。
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(json.dumps(card, ensure_ascii=False, indent=1) + "\n",
-                       encoding="utf-8")
+        candidate = path.with_name(f'.{uuid.uuid4().hex}.tmp')
+        with candidate.open('x', encoding='utf-8') as f:
+            tmp = candidate
+            json.dump(card, f, ensure_ascii=False, indent=1)
+            f.write('\n')
         os.replace(tmp, path)
         log.info("人格已固化到 %s", path.name)
+        return True
     except Exception as exc:
-        log.warning("写 persona.json 失败：%s", exc)
+        log.warning("写 %s 失败：%s", path, exc)
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError as err:
+                log.warning("人格临时文件未清理：%s", err)
+        return False
+
+
+def missing(settings) -> bool:
+    """只有确认不存在才允许生成，读权限不足或断链都按已有文件处理。"""
+    try:
+        card_path(settings).lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass
+    return False
 
 
 async def ensure(llm, store, seed: str = "", hint: str = "", force: bool = False,
@@ -114,20 +143,22 @@ async def ensure(llm, store, seed: str = "", hint: str = "", force: bool = False
     if not force:
         existing = store.persona()
         if existing:
+            if settings is not None and not missing(settings):
+                print(f"[!] {card_path(settings)} 不可用，沿用数据库人格，原文件已保留。", file=sys.stderr)
             return existing
+        if store.has_persona():
+            raise RuntimeError("数据库人格损坏，请恢复有效角色卡或使用 init --new 明确换人。")
 
     # persona.json 在、但读不了/结构不对：不许自作主张生成新人覆盖它。
-    # "换人"必须是用户亲手删文件这个动作，不能是坏运气——静默覆盖等于
-    # 她悄悄变成另一个人，原卡（可能还能修）也永远没了。
-    # 【收紧 2026-11-17】force 也不豁免这条（reset 时 force=True 也一样）。
-    if settings is not None and card_path(settings).exists():
+    if settings is not None and not missing(settings):
         raise RuntimeError(
             f"persona.json 存在但读不了或结构不对：{card_path(settings)}\n"
             "  不会自动生成新人覆盖它——那等于她悄悄换了一个人。\n"
             "  处理方式二选一：\n"
             "    ① 修好这个文件（或从备份恢复），重跑；\n"
-            "    ② 确认要重新造人：删掉这个文件，再跑 python run.py init")
+            "    ② 确认要重新造人：移走这个文件，再跑 python run.py init --new")
 
+    from . import prompts
     log.info("没有 persona.json，正在生成一个人……")
     raw = await llm.json_call(
         system=prompts.GENESIS_SYSTEM,
@@ -135,40 +166,39 @@ async def ensure(llm, store, seed: str = "", hint: str = "", force: bool = False
         temperature=1.05,
         max_tokens=5000,
     )
+    if not isinstance(raw, dict):
+        raise RuntimeError("人格生成失败，模型没有返回角色卡。")
     for wrapper in ("card", "persona", "character", "data"):
         inner = raw.get(wrapper)
         if isinstance(inner, dict) and (inner.get("name") or inner.get("self")):
             raw = inner
             break
 
-    card = _normalize(raw)
-
-    # 假模型生成的东西不落库、也不落文件：落库之后 ensure 会一直吃
-    # 库里的那张卡（if existing: return existing），填上 key 重启也换不回真人，
-    # 除非用户自己想到 python run.py reset。
-    if settings is not None and getattr(settings, "mock", False):
-        store.log("persona", "mock 生成（不落库、不写文件）")
-        log.warning("现在是离线假模型：这张人格不会保存，填上 key 重启会重新生成")
-        return card
-
-    if not _looks_valid(card):
+    if not _looks_valid(raw):
         store.log("persona_rejected", {
             "why": "生成结果不像一份完整人格",
-            "name": card.get("name"),
-            "self_len": len(str(card.get("self") or "")),
-            "raw": str(raw)[:300],
+            "self_len": len(str(raw.get("self") or "")),
         })
         raise RuntimeError(
             "人格生成失败：模型返回的不像一份完整设定"
-            f"（名字={card.get('name')!r}，自述 {len(str(card.get('self') or ''))} 字）。\n"
+            "（请检查名字、自述和版本字段）。\n"
             "  大概率是 key 没填好、或者模型返回了报错文本。\n"
             "  修好之后重跑：python run.py init"
         )
 
-    store.save_persona(card)
+    card = _normalize(raw)
+    if settings is not None and getattr(settings, "mock", False):
+        log.warning("离线假模型生成的人格不会保存。")
+        return card
+    if settings is not None and not missing(settings):
+        raise RuntimeError("生成期间角色卡文件发生变化，已停止保存。")
+    store.save_persona(card, version=int(card.get('version', 2)))
     store.log("persona", f"生成人格：{card.get('name')}")
-    if settings is not None:
-        write_fixed(settings, card)
+    if settings is not None and not write_fixed(settings, card):
+        print(f"\n[!] 人格仅保存在 {store.path}，写入固定人格文件失败：{card_path(settings)}",
+              file=sys.stderr)
+        print("    请检查目录权限，保留该数据库并重跑 init 补写角色卡。",
+              file=sys.stderr)
     return card
 
 
