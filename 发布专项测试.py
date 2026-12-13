@@ -25,7 +25,8 @@ class Release(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix='她 发布 ')
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        # Windows TEMP 可能使用 8.3 短路径，和清理清单统一使用解析后的路径。
+        self.root = Path(tmp.name).resolve()
         self.card = self.root / '固定 角色.json'
         self.db = self.root / 'engine.db'
         self.settings = config.Settings(db_path=str(self.db), persona_json=str(self.card))
@@ -327,7 +328,8 @@ class Release(unittest.TestCase):
         for code, marker in [(0, 'SUCCESS'), (8, 'PARTIAL'), (5, 'FAILED'), (6, 'NOT RUN'),
                              (7, 'cancelled'), (0, 'command=console')]:
             name = 'console.bat' if marker == 'command=console' else '清空记忆.bat'
-            run = subprocess.run(['cmd.exe', '/d', '/c', name], cwd=self.root,
+            # 无中文代码页的 Windows 主机也要能在解析脚本名之前切到 UTF-8。
+            run = subprocess.run(['cmd.exe', '/d', '/c', 'chcp 65001 >nul && ' + name], cwd=self.root,
                                  input=b'NO\r\n' if code == 7 else b'YES\r\n',
                                  capture_output=True, timeout=15, env=dict(env, CODE=str(code)))
             self.assertIn(marker.encode(), run.stdout, (run.stdout, run.stderr))
@@ -336,5 +338,26 @@ class Release(unittest.TestCase):
                 self.assertNotIn(b'SUCCESS', run.stdout)
 
 
+class ReleaseResult(unittest.TextTestResult):
+    def _annotate(self, test, err):
+        if os.environ.get('GITHUB_ACTIONS') != 'true':
+            return
+        tb = err[2]
+        line = 1
+        while tb:
+            if tb.tb_frame.f_code.co_filename == __file__:
+                line = tb.tb_lineno
+            tb = tb.tb_next
+        print(f'::error file=发布专项测试.py,line={line}::{test.id()} {err[0].__name__}')
+
+    def addError(self, test, err):
+        self._annotate(test, err)
+        super().addError(test, err)
+
+    def addFailure(self, test, err):
+        self._annotate(test, err)
+        super().addFailure(test, err)
+
+
 if __name__ == '__main__':
-    unittest.main(verbosity=2)
+    unittest.main(testRunner=unittest.TextTestRunner(verbosity=2, resultclass=ReleaseResult))
